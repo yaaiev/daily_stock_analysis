@@ -15,13 +15,15 @@ import logging
 import re
 import threading
 import time
+import xml.etree.ElementTree as ET
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
+from html import unescape
 from typing import List, Dict, Any, Optional, Tuple
 from itertools import cycle
-from urllib.parse import parse_qsl, unquote, urlparse
+from urllib.parse import parse_qsl, quote_plus, unquote, urlparse
 import requests
 from newspaper import Article, Config
 from tenacity import (
@@ -2081,6 +2083,243 @@ class SearXNGSearchProvider(BaseSearchProvider):
             search_time=elapsed,
         )
 
+class RSSNewsSearchProvider(BaseSearchProvider):
+    """RSS news fallback inspired by the ai-intel-terminal feed connector."""
+
+    BING_NEWS_TEMPLATE = (
+        "https://www.bing.com/news/search?q={query}&format=rss&setlang={lang}&cc={country}"
+    )
+    GOOGLE_NEWS_TEMPLATE = (
+        "https://news.google.com/rss/search?q={query}&hl={hl}&gl={country}&ceid={country}:{ceid_lang}"
+    )
+    USER_AGENT = (
+        "daily_stock_analysis/0.1 (+https://github.com/yaaiev/daily_stock_analysis; rss-fallback)"
+    )
+
+    def __init__(self, *, enabled: bool = True, timeout_seconds: int = 12):
+        super().__init__(["rss"] if enabled else [], "RSSNews")
+        self._enabled = bool(enabled)
+        self._timeout_seconds = max(3, int(timeout_seconds))
+
+    @property
+    def is_available(self) -> bool:
+        return self._enabled
+
+    @classmethod
+    def _strip_html(cls, value: str) -> str:
+        text = re.sub(r"<[^>]+>", " ", value or "")
+        text = unescape(text)
+        text = re.sub(r"\s+", " ", text)
+        return text.strip()
+
+    @classmethod
+    def _query_locale(cls, query: str) -> Dict[str, str]:
+        if SearchService._contains_chinese_text(query):
+            return {
+                "lang": "zh-Hans",
+                "country": "CN",
+                "hl": "zh-CN",
+                "ceid_lang": "zh-Hans",
+            }
+        return {
+            "lang": "en-US",
+            "country": "US",
+            "hl": "en-US",
+            "ceid_lang": "en",
+        }
+
+    @classmethod
+    def _build_feed_urls(cls, query: str, days: int) -> List[str]:
+        locale = cls._query_locale(query)
+        q = quote_plus(f"{query} when:{max(1, int(days))}d")
+        return [
+            cls.GOOGLE_NEWS_TEMPLATE.format(
+                query=q,
+                hl=locale["hl"],
+                country=locale["country"],
+                ceid_lang=locale["ceid_lang"],
+            ),
+            cls.BING_NEWS_TEMPLATE.format(
+                query=q,
+                lang=locale["lang"],
+                country=locale["country"],
+            ),
+        ]
+
+    def _fetch_xml(self, url: str) -> str:
+        response = requests.get(
+            url,
+            headers={"User-Agent": self.USER_AGENT},
+            timeout=self._timeout_seconds,
+        )
+        response.raise_for_status()
+        return response.text
+
+    @classmethod
+    def _append_result(
+        cls,
+        results: List[SearchResult],
+        seen_urls: set[str],
+        *,
+        title: str,
+        snippet: str,
+        url: str,
+        source: str,
+        published_date: Optional[str],
+        max_results: int,
+    ) -> None:
+        normalized_url = (url or "").strip()
+        if not title or not normalized_url or normalized_url in seen_urls:
+            return
+        seen_urls.add(normalized_url)
+        results.append(
+            SearchResult(
+                title=title.strip(),
+                snippet=cls._strip_html(snippet)[:500],
+                url=normalized_url,
+                source=source.strip() or urlparse(normalized_url).netloc,
+                published_date=(published_date or "").strip() or None,
+            )
+        )
+        if len(results) > max_results:
+            del results[max_results:]
+
+    @classmethod
+    def _parse_rss_item(
+        cls,
+        item: ET.Element,
+        *,
+        fallback_url: str,
+        results: List[SearchResult],
+        seen_urls: set[str],
+        max_results: int,
+    ) -> None:
+        title = item.findtext("title", "").strip()
+        link = item.findtext("link", "").strip() or fallback_url
+        description = item.findtext("description", "").strip()
+        published_at = item.findtext("pubDate", "").strip() or item.findtext("published", "").strip()
+        source = item.findtext("source", "").strip() or urlparse(link).netloc
+        cls._append_result(
+            results,
+            seen_urls,
+            title=title,
+            snippet=description or title,
+            url=link,
+            source=source,
+            published_date=published_at,
+            max_results=max_results,
+        )
+
+    @classmethod
+    def _parse_atom_entry(
+        cls,
+        entry: ET.Element,
+        *,
+        fallback_url: str,
+        results: List[SearchResult],
+        seen_urls: set[str],
+        max_results: int,
+    ) -> None:
+        ns = "{http://www.w3.org/2005/Atom}"
+        title = entry.findtext(f"{ns}title", "").strip()
+        summary = (
+            entry.findtext(f"{ns}summary", "").strip()
+            or entry.findtext(f"{ns}content", "").strip()
+        )
+        published_at = (
+            entry.findtext(f"{ns}updated", "").strip()
+            or entry.findtext(f"{ns}published", "").strip()
+        )
+        source = entry.findtext(f"{ns}source/{ns}title", "").strip()
+        link = fallback_url
+        for link_elem in entry.findall(f"{ns}link"):
+            href = (link_elem.attrib.get("href") or "").strip()
+            rel = (link_elem.attrib.get("rel") or "alternate").strip()
+            if href and rel == "alternate":
+                link = href
+                break
+        cls._append_result(
+            results,
+            seen_urls,
+            title=title,
+            snippet=summary or title,
+            url=link,
+            source=source or urlparse(link).netloc,
+            published_date=published_at,
+            max_results=max_results,
+        )
+
+    @classmethod
+    def _parse_feed(cls, xml_text: str, *, fallback_url: str, max_results: int) -> List[SearchResult]:
+        root = ET.fromstring(xml_text)
+        results: List[SearchResult] = []
+        seen_urls: set[str] = set()
+
+        for item in root.findall(".//item"):
+            cls._parse_rss_item(
+                item,
+                fallback_url=fallback_url,
+                results=results,
+                seen_urls=seen_urls,
+                max_results=max_results,
+            )
+            if len(results) >= max_results:
+                return results
+
+        for entry in root.findall(".//{http://www.w3.org/2005/Atom}entry"):
+            cls._parse_atom_entry(
+                entry,
+                fallback_url=fallback_url,
+                results=results,
+                seen_urls=seen_urls,
+                max_results=max_results,
+            )
+            if len(results) >= max_results:
+                return results
+
+        return results
+
+    def _do_search(self, query: str, api_key: str, max_results: int, days: int = 7) -> SearchResponse:
+        errors: List[str] = []
+        aggregated: List[SearchResult] = []
+        seen_urls: set[str] = set()
+
+        for feed_url in self._build_feed_urls(query, days):
+            try:
+                xml_text = self._fetch_xml(feed_url)
+                parsed = self._parse_feed(xml_text, fallback_url=feed_url, max_results=max_results)
+                for item in parsed:
+                    if item.url in seen_urls:
+                        continue
+                    seen_urls.add(item.url)
+                    aggregated.append(item)
+                    if len(aggregated) >= max_results:
+                        break
+                if aggregated:
+                    logger.info("[RSSNews] feed=%s 返回 %s 条结果", feed_url, len(parsed))
+                if len(aggregated) >= max_results:
+                    break
+            except Exception as exc:
+                logger.warning("[RSSNews] 拉取 RSS feed 失败: %s (%s)", feed_url, exc)
+                errors.append(str(exc))
+
+        if aggregated:
+            return SearchResponse(
+                query=query,
+                results=aggregated[:max_results],
+                provider=self.name,
+                success=True,
+            )
+
+        error_message = "；".join(errors[:2]) if errors else "RSS feed 未返回有效结果"
+        return SearchResponse(
+            query=query,
+            results=[],
+            provider=self.name,
+            success=False,
+            error_message=error_message,
+        )
+
 
 class SearchService:
     """
@@ -2127,6 +2366,8 @@ class SearchService:
         minimax_keys: Optional[List[str]] = None,
         searxng_base_urls: Optional[List[str]] = None,
         searxng_public_instances_enabled: bool = True,
+        rss_news_enabled: bool = True,
+        rss_timeout_seconds: int = 12,
         news_max_age_days: int = 3,
         news_strategy_profile: str = "short",
     ):
@@ -2142,6 +2383,8 @@ class SearchService:
             minimax_keys: MiniMax API Key 列表
             searxng_base_urls: SearXNG 实例地址列表（自建无配额兜底）
             searxng_public_instances_enabled: 未配置自建实例时，是否自动使用公共 SearXNG 实例
+            rss_news_enabled: 是否启用 RSS 新闻兜底抓取
+            rss_timeout_seconds: RSS 新闻抓取超时时间（秒）
             news_max_age_days: 新闻最大时效（天）
             news_strategy_profile: 新闻窗口策略档位（ultra_short/short/medium/long）
         """
@@ -2189,7 +2432,17 @@ class SearchService:
             self._providers.append(MiniMaxSearchProvider(minimax_keys))
             logger.info(f"已配置 MiniMax 搜索，共 {len(minimax_keys)} 个 API Key")
 
-        # 6. SearXNG（自建实例优先；未配置时可自动发现公共实例）
+        # 6. RSS feed fallback（参考 ai-intel-terminal 的 RSS 抓取链路）
+        if rss_news_enabled:
+            self._providers.append(
+                RSSNewsSearchProvider(
+                    enabled=True,
+                    timeout_seconds=rss_timeout_seconds,
+                )
+            )
+            logger.info("已启用 RSS 新闻兜底抓取")
+
+        # 7. SearXNG（自建实例优先；未配置时可自动发现公共实例）
         searxng_provider = SearXNGSearchProvider(
             searxng_base_urls,
             use_public_instances=bool(searxng_public_instances_enabled and not searxng_base_urls),
@@ -2201,7 +2454,7 @@ class SearchService:
             else:
                 logger.info("已启用 SearXNG 公共实例自动发现模式")
 
-        # 7. Anspire Search（实时智能搜索优化）
+        # 8. Anspire Search（实时智能搜索优化）
         if anspire_keys:
             self._providers.insert(0, AnspireSearchProvider(anspire_keys))
             logger.info(f"已配置 Anspire Search 搜索，共 {len(anspire_keys)} 个 API Key")
@@ -3104,57 +3357,89 @@ class SearchService:
             provider_max_results,
         )
         
-        # 轮流使用不同的搜索引擎
+        # 轮流变更首选 provider，但每个维度都允许自动降级到后续 provider。
         provider_index = 0
         
         for dim in search_dimensions:
             if search_count >= max_searches:
                 break
             
-            # 选择搜索引擎（轮流使用）
             available_providers = [p for p in self._providers if p.is_available]
             if not available_providers:
                 break
-            
-            provider = available_providers[provider_index % len(available_providers)]
-            provider_index += 1
-            
-            logger.info(f"[情报搜索] {dim['desc']}: 使用 {provider.name}")
 
-            if isinstance(provider, TavilySearchProvider) and dim.get('tavily_topic'):
-                response = provider.search(
-                    dim['query'],
-                    max_results=provider_max_results,
-                    days=search_days,
-                    topic=dim['tavily_topic'],
-                )
-            else:
-                response = provider.search(
-                    dim['query'],
-                    max_results=provider_max_results,
-                    days=search_days,
-                )
-            if dim['strict_freshness']:
-                filtered_response = self._filter_news_response(
-                    response,
-                    search_days=search_days,
-                    max_results=target_per_dimension,
-                    log_scope=f"{stock_code}:{provider.name}:{dim['name']}",
-                )
-            else:
-                filtered_response = self._normalize_and_limit_response(
-                    response,
-                    max_results=target_per_dimension,
-                )
-            results[dim['name']] = filtered_response
+            ordered_providers = [
+                available_providers[(provider_index + offset) % len(available_providers)]
+                for offset in range(len(available_providers))
+            ]
+            provider_index += 1
+
+            selected_response: Optional[SearchResponse] = None
+            for provider in ordered_providers:
+                logger.info(f"[情报搜索] {dim['desc']}: 尝试 {provider.name}")
+
+                if isinstance(provider, TavilySearchProvider) and dim.get('tavily_topic'):
+                    response = provider.search(
+                        dim['query'],
+                        max_results=provider_max_results,
+                        days=search_days,
+                        topic=dim['tavily_topic'],
+                    )
+                else:
+                    response = provider.search(
+                        dim['query'],
+                        max_results=provider_max_results,
+                        days=search_days,
+                    )
+
+                if dim['strict_freshness']:
+                    filtered_response = self._filter_news_response(
+                        response,
+                        search_days=search_days,
+                        max_results=target_per_dimension,
+                        log_scope=f"{stock_code}:{provider.name}:{dim['name']}",
+                    )
+                else:
+                    filtered_response = self._normalize_and_limit_response(
+                        response,
+                        max_results=target_per_dimension,
+                    )
+
+                selected_response = filtered_response
+                if filtered_response.success and filtered_response.results:
+                    break
+
+                if response.success and not filtered_response.results:
+                    logger.info(
+                        "[情报搜索] %s: %s 原始返回 %s 条，但过滤后为空，继续尝试下一 provider",
+                        dim['desc'],
+                        provider.name,
+                        len(response.results),
+                    )
+                else:
+                    logger.warning(
+                        "[情报搜索] %s: %s 搜索失败 - %s，继续尝试下一 provider",
+                        dim['desc'],
+                        provider.name,
+                        response.error_message,
+                    )
+
+            results[dim['name']] = selected_response or SearchResponse(
+                query=dim['query'],
+                results=[],
+                provider="None",
+                success=False,
+                error_message="所有 provider 均未返回有效结果",
+            )
             search_count += 1
             
+            response = results[dim['name']]
             if response.success:
                 logger.info(
-                    "[情报搜索] %s: 原始=%s条, 过滤后=%s条",
+                    "[情报搜索] %s: 最终来源=%s, 过滤后=%s条",
                     dim['desc'],
+                    response.provider,
                     len(response.results),
-                    len(filtered_response.results),
                 )
             else:
                 logger.warning(f"[情报搜索] {dim['desc']}: 搜索失败 - {response.error_message}")
@@ -3444,6 +3729,8 @@ def get_search_service() -> SearchService:
                     minimax_keys=config.minimax_api_keys,
                     searxng_base_urls=config.searxng_base_urls,
                     searxng_public_instances_enabled=config.searxng_public_instances_enabled,
+                    rss_news_enabled=getattr(config, "rss_news_enabled", True),
+                    rss_timeout_seconds=getattr(config, "rss_news_timeout_seconds", 12),
                     news_max_age_days=config.news_max_age_days,
                     news_strategy_profile=getattr(config, "news_strategy_profile", "short"),
                 )

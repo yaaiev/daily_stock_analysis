@@ -858,6 +858,8 @@ def main() -> int:
                     minimax_keys=config.minimax_api_keys,
                     searxng_base_urls=config.searxng_base_urls,
                     searxng_public_instances_enabled=config.searxng_public_instances_enabled,
+                    rss_news_enabled=getattr(config, "rss_news_enabled", True),
+                    rss_timeout_seconds=getattr(config, "rss_news_timeout_seconds", 12),
                     news_max_age_days=config.news_max_age_days,
                     news_strategy_profile=getattr(config, "news_strategy_profile", "short"),
                 )
